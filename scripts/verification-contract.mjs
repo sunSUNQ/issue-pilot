@@ -12,6 +12,28 @@ export function hasVerificationContract(body = '') {
   return String(body ?? '').split(/\r?\n/).some((line) => line.trim() === CONTRACT_HEADING);
 }
 
+// GOV-03 (#149) — machine gates consumed by propose/approve.
+// 开发类 Issue 必须携带合法合同块；type:decision 豁免（决策非开发任务）。
+export const DEVELOPMENT_TYPES = new Set(['bug', 'feature', 'maintenance', 'research']);
+
+// propose gate: new development issues MUST carry a valid contract block.
+// Returns the parsed contract or null (decision exemption). Throws fail-closed.
+export function requireVerificationContractFor(type, body = '') {
+  if (!DEVELOPMENT_TYPES.has(type)) return null;
+  return parseVerificationContract(body);
+}
+
+// approve gate: validate the block only when present (存量 Issue 默认豁免).
+// Returns the parsed contract or null (no block). Throws on malformed block.
+export function validateVerificationContractIfPresent(body = '', base = null) {
+  if (!hasVerificationContract(body)) return null;
+  const contract = parseVerificationContract(body);
+  if (base && contract.baseline !== base) {
+    throw new Error(`验证合同 baseline "${contract.baseline}" 与仓库 base "${base}" 不一致。`);
+  }
+  return contract;
+}
+
 // Parse the「## 验证合同」block. Returns { baseline, checks[], fixtures[],
 // metrics[], accept, canonical, sha256 }. Throws Error on any violation
 // (fail-closed; message is machine-readable and safe to surface to users).
