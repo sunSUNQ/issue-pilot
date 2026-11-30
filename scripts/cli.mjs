@@ -10,10 +10,11 @@ import {
   parseArgs, parseStateComments, PR_JSON_FIELDS, prIdentityViolations, prRepositoryFromUrl, productGh,
   repoAccess, repoAliasOf, repoDescriptor, resolveProposeRepo, reviewKey,
   requireIssueOwner, requiredChecksFromRuleset, root, run, runShell,
-  saveState, setNeed, setStatus, slugify, soloMode, soloScopeAllows, stateComment, statePath,
+  saveState, setNeed, setStatus, sha256Hex, slugify, soloMode, soloScopeAllows, stateComment, statePath,
   stateRebuildSummary, STATE_SCHEMA,
   validReviewerLgtm, verifyLauncherIdentity, worktreePath,
 } from './lib.mjs';
+import { buildContentManifest, buildEvidenceRecord, parseVerificationContract } from './verification-contract.mjs';
 
 const STATUS_COLORS = {
   candidate: 'BFDADC', 'needs-triage': 'FBCA04', 'needs-owner': 'D93F0B',
@@ -39,6 +40,7 @@ function usage() {
   approve <issue>
   run <issue>
   submit <issue>
+  precommit <issue>    Pre-Commit Qualification Gate（验证合同+内容清单+证据绑定）
   bind <issue> --pr <n> [--branch <head>] [--base <base>] [--sha <commit>]
   ci <issue>
   state rebuild <issue> [--dry-run]
@@ -542,6 +544,137 @@ function review(config, number, flags) {
 // getRequiredChecks(repo, base) -> [{ context, integration_id|null }]
 // Rulesets + Branch Protection 双查取并集，key=(context, integration_id) 去重。
 // 空并集或 Rulesets 不可读 → fail-closed；BP 404 属预期（跳过）。
+// ---------------------------------------------------------------------------
+// precommit <issue> — Pre-Commit Qualification Gate（GOV-01）。
+// 本地、fail-closed：验证合同解析（Schema V1）→ 工作区一致性 → 内容清单
+// （base SHA + 逐文件 sha256）→ 逐条 checks → 证据记录（GATE-1/2/6）。
+// 证据写入 worktree `.issue-pilot/precommit-evidence.json` + state additive。
+// ---------------------------------------------------------------------------
+const PRE_COMMIT_EVIDENCE_REL = '.issue-pilot/precommit-evidence.json';
+
+function runCheck(command, cwd) {
+  const shell = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh';
+  const args = process.platform === 'win32'
+    ? ['-NoProfile', '-NonInteractive', '-Command', command]
+    : ['-lc', command];
+  return run(shell, args, { cwd, allowFailure: true });
+}
+
+function hashWorktreeFile(target, relPath) {
+  return sha256Hex(fs.readFileSync(path.join(target, relPath), 'utf8'));
+}
+
+function hashGitBlob(target, ref, relPath) {
+  const result = run('git', ['-C', target, 'show', `${ref}:${relPath}`], { allowFailure: true });
+  if (result.status !== 0) fail(`无法读取 base 版本文件 ${relPath}（fail-closed）`);
+  return sha256Hex(result.stdout);
+}
+
+function precommit(config, number) {
+  // 生产者身份（审计链）；凭据问题报明确原因而非「验证失败」（风险 R4）
+  let identity;
+  try {
+    identity = verifyLauncherIdentity(process.env);
+  } catch (error) {
+    fail(`precommit 身份校验失败（请先续签 launcher 凭据）：${error.message}`);
+  }
+  const item = issue(config, number);
+  if (item.state !== 'OPEN') fail(`Issue #${number} 不是 OPEN。`);
+  const status = labelsOf(item).find((label) => label.startsWith('status:'))?.slice(7);
+  if (!['approved', 'in-progress', 'in-review'].includes(status)) {
+    fail(`precommit 仅限 approved/in-progress/in-review 状态（当前 ${status ?? '(无)'}）。`);
+  }
+  const alias = repoAliasOf(item, config);
+  const repo = repoDescriptor(config, alias);
+  const target = worktreePath(config, alias, number);
+  if (path.resolve(process.cwd()) !== path.resolve(target)) {
+    fail(`precommit 必须在 Issue worktree 根目录执行：${target}`);
+  }
+  // GATE-0：验证合同（统一 Schema V1，GOV-01/GOV-03 共用解析器）
+  let contract;
+  try {
+    contract = parseVerificationContract(item.body);
+  } catch (error) {
+    fail(`验证合同解析失败（GATE-0 fail-closed）：${error.message}`);
+  }
+  if (contract.baseline !== repo.base) {
+    fail(`验证合同 baseline "${contract.baseline}" 与仓库 base "${repo.base}" 不一致。`);
+  }
+  // 工作区一致性：未跟踪文件 fail-closed（证据文件自身豁免）
+  const untracked = run('git', ['-C', target, 'ls-files', '--others', '--exclude-standard']).stdout
+    .split(/\r?\n/).filter((line) => line && line !== PRE_COMMIT_EVIDENCE_REL);
+  if (untracked.length) {
+    fail(`存在未跟踪文件（precommit fail-closed）：\n- ${untracked.join('\n- ')}\n请先 commit 或加入 .gitignore。`);
+  }
+  // GATE-1：base SHA + 变更文件清单（逐文件 sha256；删除文件取 base 版本哈希）
+  const baseRes = run('git', ['-C', target, 'rev-parse', '--verify', `origin/${repo.base}`], { allowFailure: true });
+  if (baseRes.status !== 0) fail(`无法解析 origin/${repo.base}（fail-closed）：${baseRes.stderr || ''}`);
+  const baseSha = baseRes.stdout;
+  const diffOut = run('git', ['-C', target, 'diff', '--name-status', baseSha]).stdout;
+  const files = [];
+  for (const raw of diffOut.split(/\r?\n/).filter(Boolean)) {
+    const [statusRaw, ...rest] = raw.split('\t');
+    const statusLetter = statusRaw[0];
+    if (statusLetter === 'R') {
+      const [oldPath, newPath] = rest;
+      files.push({ path: oldPath, status: 'deleted', sha256: hashGitBlob(target, baseSha, oldPath) });
+      files.push({ path: newPath, status: 'added', sha256: hashWorktreeFile(target, newPath) });
+    } else if (statusLetter === 'D') {
+      files.push({ path: rest[0], status: 'deleted', sha256: hashGitBlob(target, baseSha, rest[0]) });
+    } else {
+      files.push({ path: rest[0], status: statusLetter === 'A' ? 'added' : 'modified', sha256: hashWorktreeFile(target, rest[0]) });
+    }
+  }
+  if (!files.length) fail('相对 base 无任何变更文件（无可验证内容）。');
+  const reposLocal = fs.readFileSync(path.join(root, 'config', 'repos.local.json'), 'utf8');
+  const manifest = buildContentManifest({
+    baseSha,
+    files,
+    contractSha256: contract.sha256,
+    reposLocalSha256: sha256Hex(reposLocal),
+  });
+  // GATE-2：逐条运行合同 checks（允许失败，证据完整记录）
+  const verification = [];
+  let allPassed = true;
+  for (let index = 0; index < contract.checks.length; index += 1) {
+    const command = contract.checks[index];
+    const startedAt = new Date().toISOString();
+    const result = runCheck(command, target);
+    const finishedAt = new Date().toISOString();
+    verification.push({
+      id: `check-${index + 1}`,
+      command,
+      exit_code: result.status ?? -1,
+      summary_sha256: sha256Hex(`${result.stdout || ''}\n${result.stderr || ''}`),
+      started_at: startedAt,
+      finished_at: finishedAt,
+    });
+    if (result.status !== 0) allPassed = false;
+  }
+  const verdict = allPassed ? 'passed' : 'failed';
+  const producedAt = new Date().toISOString();
+  const evidence = buildEvidenceRecord({
+    config, number, alias, base: repo.base, manifest, verification, verdict, identity, producedAt,
+  });
+  // GATE-6：证据落盘 + state additive（成功/失败均留痕；state sha == 文件字节 sha，可直接验证）
+  const evidenceDir = path.join(target, '.issue-pilot');
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const evidenceBytes = `${JSON.stringify(evidence)}\n`;
+  fs.writeFileSync(path.join(evidenceDir, 'precommit-evidence.json'), evidenceBytes, 'utf8');
+  saveState(config, alias, number, {
+    precommitEvidence: { sha256: sha256Hex(evidenceBytes), verdict, producedAt },
+  });
+  const failedChecks = verification.filter((v) => v.exit_code !== 0).map((v) => v.command);
+  console.log([
+    `precommit #${number}: ${verdict}`,
+    `- manifest ${manifest.sha256.slice(0, 12)}（base ${baseSha.slice(0, 12)}，${files.length} 个变更文件）`,
+    `- contract ${contract.sha256.slice(0, 12)}；checks ${verification.length} 条`,
+    `- 证据：${path.join(target, PRE_COMMIT_EVIDENCE_REL)}`,
+    ...(verdict === 'failed' ? [`- 失败 check：${failedChecks.join('；')}`] : []),
+  ].join('\n'));
+  if (verdict === 'failed') process.exitCode = 1;
+}
+
 function getRequiredChecks(config, repo, base) {
   const required = [];
   const seen = new Set();
@@ -1094,6 +1227,7 @@ try {
     else if (command === 'approve') approve(config, requireNumber(positionals[0]));
     else if (command === 'run') startRun(config, requireNumber(positionals[0]));
     else if (command === 'submit') submit(config, requireNumber(positionals[0]));
+    else if (command === 'precommit') precommit(config, requireNumber(positionals[0]));
     else if (command === 'bind') bind(config, requireNumber(positionals[0]), flags);
     else if (command === 'ci') ci(config, requireNumber(positionals[0]));
     else if (command === 'state') stateCommand(config, positionals, flags);
