@@ -684,6 +684,10 @@ function precommit(config, number) {
   const unstagedModified = run('git', ['-C', target, 'diff', '--name-only']).stdout.split(/\r?\n/).filter(Boolean);
   const mismatch = stagedWorktreeMismatch(stagedNames, worktreeNames);
   const contentDivergence = unstagedModified.filter((p) => stagedNames.includes(p));
+  const stagedGovernance = stagedNames.filter((p) => p.startsWith('.issue-pilot/'));
+  if (stagedGovernance.length) {
+    fail(`治理文件不得纳入提交（precommit fail-closed）：\n- ${stagedGovernance.join('\n- ')}\n请 git reset 这些路径；证据与 hook 脚本仅存在于工作区。`);
+  }
   if (mismatch.stagedOnly.length || mismatch.worktreeOnly.length || contentDivergence.length) {
     fail([
       '暂存区与工作区不一致（precommit fail-closed）：',
