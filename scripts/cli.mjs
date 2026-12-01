@@ -14,7 +14,7 @@ import {
   stateRebuildSummary, STATE_SCHEMA,
   validReviewerLgtm, verifyLauncherIdentity, worktreePath,
 } from './lib.mjs';
-import { buildContentManifest, buildEvidenceRecord, parseVerificationContract, requireVerificationContractFor, validateVerificationContractIfPresent } from './verification-contract.mjs';
+import { buildContentManifest, buildEvidenceRecord, collectManifestInputs, hookTemplate, parseVerificationContract, requireVerificationContractFor, stagedWorktreeMismatch, submissionEvidenceGate, untrackedViolations, validateVerificationContractIfPresent } from './verification-contract.mjs';
 
 const STATUS_COLORS = {
   candidate: 'BFDADC', 'needs-triage': 'FBCA04', 'needs-owner': 'D93F0B',
@@ -41,6 +41,7 @@ function usage() {
   run <issue>
   submit <issue>
   precommit <issue>    Pre-Commit Qualification Gate（验证合同+内容清单+证据绑定）
+  hook <issue> <install|uninstall|restore|status>   GOV-02 opt-in pre-commit hook 管理
   bind <issue> --pr <n> [--branch <head>] [--base <base>] [--sha <commit>]
   ci <issue>
   state rebuild <issue> [--dry-run]
@@ -295,7 +296,8 @@ function submit(config, number) {
   if (refusal) fail(refusal);
   const target = worktreePath(config, alias, number);
   if (!fs.existsSync(target)) fail(`worktree 不存在：${target}`);
-  const status = run('git', ['-C', target, 'status', '--porcelain']).stdout;
+  const status = run('git', ['-C', target, 'status', '--porcelain']).stdout
+    .split(/\r?\n/).filter((line) => line && !line.includes('.issue-pilot/')).join('\n');
   if (status) fail('worktree 不干净；请先检查并 commit 所有交付物。');
   const branch = run('git', ['-C', target, 'branch', '--show-current']).stdout;
   const baseRef = run('git', ['-C', target, 'rev-parse', '--verify', `origin/${repo.base}`], { allowFailure: true }).status === 0
@@ -303,6 +305,44 @@ function submit(config, number) {
     : repo.base;
   const count = Number(run('git', ['-C', target, 'rev-list', '--count', `${baseRef}..HEAD`]).stdout);
   if (!count) fail(`当前分支相对 ${repo.base} 没有 commit。`);
+  // GOV-02：submit 证据门（hook 未安装/被绕过时 fail-closed；不依赖本地 hook）
+  const evidencePath = path.join(target, PRE_COMMIT_EVIDENCE_REL);
+  let evidence = null;
+  let evidenceFileSha256 = null;
+  if (fs.existsSync(evidencePath)) {
+    const evidenceBytes = fs.readFileSync(evidencePath, 'utf8');
+    evidenceFileSha256 = sha256Hex(evidenceBytes);
+    try { evidence = JSON.parse(evidenceBytes); } catch { evidence = null; }
+  }
+  const stateEvidence = loadState(config, alias, number).precommitEvidence ?? null;
+  let contract;
+  try {
+    contract = parseVerificationContract(item.body);
+  } catch (error) {
+    fail(`验证合同解析失败（fail-closed）：${error.message}`);
+  }
+  if (contract.baseline !== repo.base) {
+    fail(`验证合同 baseline "${contract.baseline}" 与仓库 base "${repo.base}" 不一致。`);
+  }
+  const reposLocal = fs.readFileSync(path.join(root, 'config', 'repos.local.json'), 'utf8');
+  let manifest;
+  try {
+    const inputs = collectManifestInputs(repo.base, worktreeIo(target));
+    manifest = buildContentManifest({
+      baseSha: inputs.baseSha, files: inputs.files,
+      contractSha256: contract.sha256, reposLocalSha256: sha256Hex(reposLocal),
+    });
+  } catch (error) {
+    fail(`submit 证据门内容清单失败（fail-closed）：${error.message}`);
+  }
+  const gate = submissionEvidenceGate({
+    evidence,
+    stateEvidence,
+    fileSha256: evidenceFileSha256,
+    recomputedManifestSha256: manifest.sha256,
+  });
+  if (!gate.ok) fail(`submit 证据门拒绝（fail-closed）：${gate.reason}`);
+  console.log(`precommit 证据有效（${stateEvidence.sha256.slice(0, 12)}，manifest ${manifest.sha256.slice(0, 12)}）`);
   for (const command of repo.checks ?? []) {
     console.log(`CHECK ${command}`);
     runShell(command, target);
@@ -573,14 +613,21 @@ function runCheck(command, cwd) {
   return run(shell, args, { cwd, allowFailure: true });
 }
 
-function hashWorktreeFile(target, relPath) {
-  return sha256Hex(fs.readFileSync(path.join(target, relPath), 'utf8'));
-}
-
-function hashGitBlob(target, ref, relPath) {
-  const result = run('git', ['-C', target, 'show', `${ref}:${relPath}`], { allowFailure: true });
-  if (result.status !== 0) fail(`无法读取 base 版本文件 ${relPath}（fail-closed）`);
-  return sha256Hex(result.stdout);
+// Injected IO bound to a worktree (collectManifestInputs 的可测试 IO 实现)。
+function worktreeIo(target) {
+  const git = (args) => {
+    const result = run('git', ['-C', target, ...args], { allowFailure: true });
+    return { ok: result.status === 0, out: result.stdout };
+  };
+  return {
+    runGit: git,
+    readFile: (rel) => fs.readFileSync(path.join(target, rel), 'utf8'),
+    gitShow: (ref, rel) => {
+      const result = git(['show', `${ref}:${rel}`]);
+      if (!result.ok) throw new Error(`无法读取 base 版本文件 ${rel}`);
+      return result.out;
+    },
+  };
 }
 
 function precommit(config, number) {
@@ -613,36 +660,55 @@ function precommit(config, number) {
   if (contract.baseline !== repo.base) {
     fail(`验证合同 baseline "${contract.baseline}" 与仓库 base "${repo.base}" 不一致。`);
   }
-  // 工作区一致性：未跟踪文件 fail-closed（证据文件自身豁免）
-  const untracked = run('git', ['-C', target, 'ls-files', '--others', '--exclude-standard']).stdout
-    .split(/\r?\n/).filter((line) => line && line !== PRE_COMMIT_EVIDENCE_REL);
+  // 工作区一致性：未跟踪文件 fail-closed（.issue-pilot/ 目录豁免：证据 + hook 脚本）
+  const untrackedRaw = run('git', ['-C', target, 'ls-files', '--others', '--exclude-standard']).stdout.split(/\r?\n/);
+  const untracked = untrackedViolations(untrackedRaw, '.issue-pilot/');
   if (untracked.length) {
     fail(`存在未跟踪文件（precommit fail-closed）：\n- ${untracked.join('\n- ')}\n请先 commit 或加入 .gitignore。`);
   }
-  // GATE-1：base SHA + 变更文件清单（逐文件 sha256；删除文件取 base 版本哈希）
-  const baseRes = run('git', ['-C', target, 'rev-parse', '--verify', `origin/${repo.base}`], { allowFailure: true });
-  if (baseRes.status !== 0) fail(`无法解析 origin/${repo.base}（fail-closed）：${baseRes.stderr || ''}`);
-  const baseSha = baseRes.stdout;
-  const diffOut = run('git', ['-C', target, 'diff', '--name-status', baseSha]).stdout;
-  const files = [];
-  for (const raw of diffOut.split(/\r?\n/).filter(Boolean)) {
-    const [statusRaw, ...rest] = raw.split('\t');
-    const statusLetter = statusRaw[0];
-    if (statusLetter === 'R') {
-      const [oldPath, newPath] = rest;
-      files.push({ path: oldPath, status: 'deleted', sha256: hashGitBlob(target, baseSha, oldPath) });
-      files.push({ path: newPath, status: 'added', sha256: hashWorktreeFile(target, newPath) });
-    } else if (statusLetter === 'D') {
-      files.push({ path: rest[0], status: 'deleted', sha256: hashGitBlob(target, baseSha, rest[0]) });
-    } else {
-      files.push({ path: rest[0], status: statusLetter === 'A' ? 'added' : 'modified', sha256: hashWorktreeFile(target, rest[0]) });
+  // 证据篡改检查（GOV-02）：既有证据文件 sha 必须与 state 绑定一致
+  const evidencePath = path.join(target, PRE_COMMIT_EVIDENCE_REL);
+  if (fs.existsSync(evidencePath)) {
+    const existingBytes = fs.readFileSync(evidencePath, 'utf8');
+    const existingSha = sha256Hex(existingBytes);
+    const stateEvidence = loadState(config, alias, number).precommitEvidence ?? null;
+    if (!stateEvidence?.sha256 || existingSha !== stateEvidence.sha256) {
+      fail('证据文件 sha256 与 state 绑定不一致（疑似篡改或未同步）——请先处理 .issue-pilot/precommit-evidence.json。');
     }
   }
-  if (!files.length) fail('相对 base 无任何变更文件（无可验证内容）。');
+  // 暂存区/工作区一致性（GOV-02 GATE-3）：验证快照必须等于提交快照。
+  // 名称级：均以 HEAD 为基准；内容级：已暂存文件若在 index 之后又被修改（unstaged
+  // 修改命中暂存集）→ 提交快照 ≠ 验证快照，fail-closed。
+  const stagedNames = run('git', ['-C', target, 'diff', '--cached', '--name-only']).stdout.split(/\r?\n/).filter(Boolean);
+  const worktreeNames = run('git', ['-C', target, 'diff', 'HEAD', '--name-only']).stdout.split(/\r?\n/).filter(Boolean);
+  const unstagedModified = run('git', ['-C', target, 'diff', '--name-only']).stdout.split(/\r?\n/).filter(Boolean);
+  const mismatch = stagedWorktreeMismatch(stagedNames, worktreeNames);
+  const contentDivergence = unstagedModified.filter((p) => stagedNames.includes(p));
+  const stagedGovernance = stagedNames.filter((p) => p.startsWith('.issue-pilot/'));
+  if (stagedGovernance.length) {
+    fail(`治理文件不得纳入提交（precommit fail-closed）：\n- ${stagedGovernance.join('\n- ')}\n请 git reset 这些路径；证据与 hook 脚本仅存在于工作区。`);
+  }
+  if (mismatch.stagedOnly.length || mismatch.worktreeOnly.length || contentDivergence.length) {
+    fail([
+      '暂存区与工作区不一致（precommit fail-closed）：',
+      ...mismatch.stagedOnly.map((p) => `- 仅暂存：${p}`),
+      ...mismatch.worktreeOnly.map((p) => `- 仅工作区（未暂存）：${p}`),
+      ...contentDivergence.map((p) => `- 暂存后又修改（提交快照≠验证快照）：${p}`),
+      '请先 git add 全部变更，使验证快照与提交快照一致。',
+    ].join('\n'));
+  }
+  // GATE-1：base SHA + 变更文件清单（逐文件 sha256；删除文件取 base 版本哈希）
+  let inputs;
+  try {
+    inputs = collectManifestInputs(repo.base, worktreeIo(target));
+  } catch (error) {
+    fail(`内容清单采集失败（fail-closed）：${error.message}`);
+  }
+  if (!inputs.files.length) fail('相对 base 无任何变更文件（无可验证内容）。');
   const reposLocal = fs.readFileSync(path.join(root, 'config', 'repos.local.json'), 'utf8');
   const manifest = buildContentManifest({
-    baseSha,
-    files,
+    baseSha: inputs.baseSha,
+    files: inputs.files,
     contractSha256: contract.sha256,
     reposLocalSha256: sha256Hex(reposLocal),
   });
@@ -680,12 +746,52 @@ function precommit(config, number) {
   const failedChecks = verification.filter((v) => v.exit_code !== 0).map((v) => v.command);
   console.log([
     `precommit #${number}: ${verdict}`,
-    `- manifest ${manifest.sha256.slice(0, 12)}（base ${baseSha.slice(0, 12)}，${files.length} 个变更文件）`,
+    `- manifest ${manifest.sha256.slice(0, 12)}（base ${inputs.baseSha.slice(0, 12)}，${inputs.files.length} 个变更文件）`,
     `- contract ${contract.sha256.slice(0, 12)}；checks ${verification.length} 条`,
     `- 证据：${path.join(target, PRE_COMMIT_EVIDENCE_REL)}`,
     ...(verdict === 'failed' ? [`- 失败 check：${failedChecks.join('；')}`] : []),
   ].join('\n'));
   if (verdict === 'failed') process.exitCode = 1;
+}
+
+// ---------------------------------------------------------------------------
+// hook <issue> <install|uninstall|restore|status> — GOV-02 opt-in pre-commit
+// hook 生命周期管理。worktree 级 core.hooksPath（不影响其他窗口/仓库）。
+// ---------------------------------------------------------------------------
+function hookCommand(config, number, action) {
+  const item = issue(config, number);
+  const alias = repoAliasOf(item, config);
+  const target = worktreePath(config, alias, number);
+  if (!fs.existsSync(target)) fail(`worktree 不存在：${target}`);
+  const hooksDir = path.join(target, '.issue-pilot', 'hooks');
+  const hookFile = path.join(hooksDir, 'pre-commit');
+  const hooksPathValue = hooksDir.replace(/\\/g, '/');
+  if (action === 'install') {
+    fs.mkdirSync(hooksDir, { recursive: true });
+    fs.writeFileSync(hookFile, hookTemplate(root, number), 'utf8');
+    // 前置：启用 per-worktree 配置（git 要求；本地 .git/config，不提交、不影响其他仓库）
+    run('git', ['-C', target, 'config', 'extensions.worktreeConfig', 'true']);
+    run('git', ['-C', target, 'config', '--worktree', 'core.hooksPath', hooksPathValue]);
+    console.log(`hook installed（opt-in，worktree 级）：\n- 脚本：${hookFile}\n- core.hooksPath=${hooksPathValue}`);
+  } else if (action === 'uninstall') {
+    run('git', ['-C', target, 'config', '--worktree', '--unset', 'core.hooksPath'], { allowFailure: true });
+    console.log('hook uninstalled（core.hooksPath 已移除；脚本保留，restore 可恢复）。');
+  } else if (action === 'restore') {
+    if (!fs.existsSync(hookFile)) fail(`hook 脚本不存在（${hookFile}），请先 install。`);
+    run('git', ['-C', target, 'config', '--worktree', 'core.hooksPath', hooksPathValue]);
+    console.log(`hook restored：core.hooksPath=${hooksPathValue}`);
+  } else if (action === 'status') {
+    const hp = run('git', ['-C', target, 'config', '--worktree', '--get', 'core.hooksPath'], { allowFailure: true });
+    const state = loadState(config, alias, number);
+    console.log([
+      `hook status #${number}：`,
+      `- core.hooksPath: ${hp.status === 0 ? hp.stdout : '(未安装)'}`,
+      `- hook 脚本: ${fs.existsSync(hookFile) ? hookFile : '(不存在)'}`,
+      `- 最近 precommit 证据: ${state.precommitEvidence ? `${state.precommitEvidence.verdict} ${state.precommitEvidence.sha256.slice(0, 12)}` : '(无)'}`,
+    ].join('\n'));
+  } else {
+    fail('hook 支持 install|uninstall|restore|status。');
+  }
 }
 
 function getRequiredChecks(config, repo, base) {
@@ -1241,6 +1347,7 @@ try {
     else if (command === 'run') startRun(config, requireNumber(positionals[0]));
     else if (command === 'submit') submit(config, requireNumber(positionals[0]));
     else if (command === 'precommit') precommit(config, requireNumber(positionals[0]));
+    else if (command === 'hook') hookCommand(config, requireNumber(positionals[0]), positionals[1]);
     else if (command === 'bind') bind(config, requireNumber(positionals[0]), flags);
     else if (command === 'ci') ci(config, requireNumber(positionals[0]));
     else if (command === 'state') stateCommand(config, positionals, flags);
