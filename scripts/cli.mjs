@@ -14,7 +14,7 @@ import {
   stateRebuildSummary, STATE_SCHEMA,
   validReviewerLgtm, verifyLauncherIdentity, worktreePath,
 } from './lib.mjs';
-import { buildContentManifest, buildEvidenceRecord, parseVerificationContract } from './verification-contract.mjs';
+import { buildContentManifest, buildEvidenceRecord, parseVerificationContract, requireVerificationContractFor, validateVerificationContractIfPresent } from './verification-contract.mjs';
 
 const STATUS_COLORS = {
   candidate: 'BFDADC', 'needs-triage': 'FBCA04', 'needs-owner': 'D93F0B',
@@ -210,6 +210,13 @@ function propose(config, flags) {
   const assignee = requireIssueOwner(flags.assignee);
   const bodyPath = path.resolve(flags['body-file']);
   if (!fs.existsSync(bodyPath)) fail(`正文文件不存在：${bodyPath}`);
+  // GOV-03：新开发 Issue 强制携带合法「## 验证合同」块（type:decision 豁免）
+  const bodyText = fs.readFileSync(bodyPath, 'utf8');
+  try {
+    requireVerificationContractFor(type, bodyText);
+  } catch (error) {
+    fail(`propose 验证合同校验失败（GOV-03 fail-closed）：${error.message}`);
+  }
   const result = controlGh([
     'issue', 'create', '-R', config.issueRepository, '--title', title,
     '--body-file', bodyPath, '--label', `status:candidate,type:${type},repo:${repo.alias}`,
@@ -234,6 +241,12 @@ function approveInternal(config, number) {
   if (item.state !== 'OPEN') fail(`Issue #${number} 不是 OPEN。`);
   assertSingleAssignee(item);   // 决策④：0/多值 assignee 阻止 approve
   const alias = repoAliasOf(item, config);
+  // GOV-03：含「## 验证合同」块的 Issue 必须解析合法（存量无块默认豁免）
+  try {
+    validateVerificationContractIfPresent(item.body, repoDescriptor(config, alias).base);
+  } catch (error) {
+    fail(`approve 验证合同校验失败（GOV-03 fail-closed）：${error.message}`);
+  }
   detectOwnerTransfer(config, alias, number, item);
   const payload = ownerTransferSnapshot(config, alias, number);
   setStatus(config, number, 'approved');
