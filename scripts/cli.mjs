@@ -14,7 +14,7 @@ import {
   stateRebuildSummary, STATE_SCHEMA,
   validReviewerLgtm, verifyLauncherIdentity, worktreePath,
 } from './lib.mjs';
-import { buildContentManifest, buildEvidenceRecord, collectManifestInputs, hookTemplate, parseVerificationContract, requireVerificationContractFor, stagedWorktreeMismatch, submissionEvidenceGate, untrackedViolations, validateVerificationContractIfPresent } from './verification-contract.mjs';
+import { buildContentManifest, buildEvidenceRecord, collectManifestInputs, dirtyViolations, hiddenIndexPathsZ, hookTemplate, parseVerificationContract, requireVerificationContractFor, splitNul, stagedWorktreeMismatch, statusPathsZ, submissionEvidenceGate, untrackedViolations, validateVerificationContractIfPresent, writePrecommitHook } from './verification-contract.mjs';
 
 const STATUS_COLORS = {
   candidate: 'BFDADC', 'needs-triage': 'FBCA04', 'needs-owner': 'D93F0B',
@@ -296,9 +296,20 @@ function submit(config, number) {
   if (refusal) fail(refusal);
   const target = worktreePath(config, alias, number);
   if (!fs.existsSync(target)) fail(`worktree 不存在：${target}`);
-  const status = run('git', ['-C', target, 'status', '--porcelain']).stdout
-    .split(/\r?\n/).filter((line) => line && !line.includes('.issue-pilot/')).join('\n');
-  if (status) fail('worktree 不干净；请先检查并 commit 所有交付物。');
+  // #155: hidden index flags can make status/diff lie about the worktree, so
+  // the clean check and the evidence tree are only trustworthy without them.
+  const hidden = hiddenIndexPathsZ(
+    run('git', ['-C', target, 'ls-files', '-v', '-z']).stdout);
+  if (hidden.length) {
+    fail(`存在 assume-unchanged/skip-worktree 路径（submit fail-closed）：\n- ${hidden.join('\n- ')}`);
+  }
+  // #155: parse porcelain paths; exempt only the repository-root `.issue-pilot/`.
+  // A substring check let `src/.issue-pilot/x` hide a dirty tracked file.
+  const dirty = dirtyViolations(statusPathsZ(
+    run('git', ['-C', target, 'status', '--porcelain=v1', '-z']).stdout));
+  if (dirty.length) {
+    fail(`worktree 不干净；请先检查并 commit 所有交付物：\n- ${dirty.join('\n- ')}`);
+  }
   const branch = run('git', ['-C', target, 'branch', '--show-current']).stdout;
   const baseRef = run('git', ['-C', target, 'rev-parse', '--verify', `origin/${repo.base}`], { allowFailure: true }).status === 0
     ? `origin/${repo.base}`
@@ -327,7 +338,11 @@ function submit(config, number) {
   const reposLocal = fs.readFileSync(path.join(root, 'config', 'repos.local.json'), 'utf8');
   let manifest;
   try {
-    const inputs = collectManifestInputs(repo.base, worktreeIo(target));
+    // #155: the evidence must describe the commit that is about to be pushed.
+    const inputs = collectManifestInputs(repo.base, treeIo(target, {
+      diffArgs: (baseSha) => ['diff', '--name-status', `${baseSha}..HEAD`],
+      treeRef: 'HEAD',
+    }));
     manifest = buildContentManifest({
       baseSha: inputs.baseSha, files: inputs.files,
       contractSha256: contract.sha256, reposLocalSha256: sha256Hex(reposLocal),
@@ -613,16 +628,23 @@ function runCheck(command, cwd) {
   return run(shell, args, { cwd, allowFailure: true });
 }
 
-// Injected IO bound to a worktree (collectManifestInputs 的可测试 IO 实现)。
-function worktreeIo(target) {
+// Injected IO bound to the tree being verified (#155): the index for
+// precommit, HEAD for submit. Reading worktree files here was the P1 — it let
+// evidence describe content the commit/push never contained.
+function treeIo(target, { diffArgs, treeRef }) {
   const git = (args) => {
     const result = run('git', ['-C', target, ...args], { allowFailure: true });
     return { ok: result.status === 0, out: result.stdout };
   };
   return {
     runGit: git,
-    readFile: (rel) => fs.readFileSync(path.join(target, rel), 'utf8'),
-    gitShow: (ref, rel) => {
+    diffNameStatus: (baseSha) => git(diffArgs(baseSha)),
+    treeFile: (rel) => {
+      const result = git(['show', `${treeRef}:${rel}`]);
+      if (!result.ok) throw new Error(`无法读取待验证快照文件 ${rel}`);
+      return result.out;
+    },
+    baseFile: (ref, rel) => {
       const result = git(['show', `${ref}:${rel}`]);
       if (!result.ok) throw new Error(`无法读取 base 版本文件 ${rel}`);
       return result.out;
@@ -660,8 +682,16 @@ function precommit(config, number) {
   if (contract.baseline !== repo.base) {
     fail(`验证合同 baseline "${contract.baseline}" 与仓库 base "${repo.base}" 不一致。`);
   }
+  // #155: hidden index flags make the worktree an unreliable proxy for the
+  // index that will be committed; reject them before any check runs.
+  const hidden = hiddenIndexPathsZ(
+    run('git', ['-C', target, 'ls-files', '-v', '-z']).stdout);
+  if (hidden.length) {
+    fail(`存在 assume-unchanged/skip-worktree 路径（precommit fail-closed）：\n- ${hidden.join('\n- ')}`);
+  }
   // 工作区一致性：未跟踪文件 fail-closed（.issue-pilot/ 目录豁免：证据 + hook 脚本）
-  const untrackedRaw = run('git', ['-C', target, 'ls-files', '--others', '--exclude-standard']).stdout.split(/\r?\n/);
+  const untrackedRaw = splitNul(
+    run('git', ['-C', target, 'ls-files', '--others', '--exclude-standard', '-z']).stdout);
   const untracked = untrackedViolations(untrackedRaw, '.issue-pilot/');
   if (untracked.length) {
     fail(`存在未跟踪文件（precommit fail-closed）：\n- ${untracked.join('\n- ')}\n请先 commit 或加入 .gitignore。`);
@@ -679,9 +709,12 @@ function precommit(config, number) {
   // 暂存区/工作区一致性（GOV-02 GATE-3）：验证快照必须等于提交快照。
   // 名称级：均以 HEAD 为基准；内容级：已暂存文件若在 index 之后又被修改（unstaged
   // 修改命中暂存集）→ 提交快照 ≠ 验证快照，fail-closed。
-  const stagedNames = run('git', ['-C', target, 'diff', '--cached', '--name-only']).stdout.split(/\r?\n/).filter(Boolean);
-  const worktreeNames = run('git', ['-C', target, 'diff', 'HEAD', '--name-only']).stdout.split(/\r?\n/).filter(Boolean);
-  const unstagedModified = run('git', ['-C', target, 'diff', '--name-only']).stdout.split(/\r?\n/).filter(Boolean);
+  const stagedNames = splitNul(
+    run('git', ['-C', target, 'diff', '--cached', '--name-only', '-z']).stdout);
+  const worktreeNames = splitNul(
+    run('git', ['-C', target, 'diff', 'HEAD', '--name-only', '-z']).stdout);
+  const unstagedModified = splitNul(
+    run('git', ['-C', target, 'diff', '--name-only', '-z']).stdout);
   const mismatch = stagedWorktreeMismatch(stagedNames, worktreeNames);
   const contentDivergence = unstagedModified.filter((p) => stagedNames.includes(p));
   const stagedGovernance = stagedNames.filter((p) => p.startsWith('.issue-pilot/'));
@@ -700,7 +733,13 @@ function precommit(config, number) {
   // GATE-1：base SHA + 变更文件清单（逐文件 sha256；删除文件取 base 版本哈希）
   let inputs;
   try {
-    inputs = collectManifestInputs(repo.base, worktreeIo(target));
+    // #155: bind the manifest to the index tree that `git commit` will write,
+    // not to the worktree. The staged-consistency gate above (plus the
+    // assume-unchanged/skip-worktree rejection) is what makes this sound.
+    inputs = collectManifestInputs(repo.base, treeIo(target, {
+      diffArgs: (baseSha) => ['diff', '--cached', '--name-status', baseSha],
+      treeRef: '',
+    }));
   } catch (error) {
     fail(`内容清单采集失败（fail-closed）：${error.message}`);
   }
@@ -768,7 +807,7 @@ function hookCommand(config, number, action) {
   const hooksPathValue = hooksDir.replace(/\\/g, '/');
   if (action === 'install') {
     fs.mkdirSync(hooksDir, { recursive: true });
-    fs.writeFileSync(hookFile, hookTemplate(root, number), 'utf8');
+    writePrecommitHook(hookFile, hookTemplate(root, number));
     // 前置：启用 per-worktree 配置（git 要求；本地 .git/config，不提交、不影响其他仓库）
     run('git', ['-C', target, 'config', 'extensions.worktreeConfig', 'true']);
     run('git', ['-C', target, 'config', '--worktree', 'core.hooksPath', hooksPathValue]);
@@ -778,15 +817,24 @@ function hookCommand(config, number, action) {
     console.log('hook uninstalled（core.hooksPath 已移除；脚本保留，restore 可恢复）。');
   } else if (action === 'restore') {
     if (!fs.existsSync(hookFile)) fail(`hook 脚本不存在（${hookFile}），请先 install。`);
+    // Git on POSIX silently skips a non-executable hook; restore must repair
+    // that, not merely point hooksPath back at it (#155).
+    fs.chmodSync(hookFile, 0o755);
     run('git', ['-C', target, 'config', '--worktree', 'core.hooksPath', hooksPathValue]);
     console.log(`hook restored：core.hooksPath=${hooksPathValue}`);
   } else if (action === 'status') {
     const hp = run('git', ['-C', target, 'config', '--worktree', '--get', 'core.hooksPath'], { allowFailure: true });
     const state = loadState(config, alias, number);
+    let executable = false;
+    try {
+      fs.accessSync(hookFile, fs.constants.X_OK);
+      executable = true;
+    } catch { executable = false; }
     console.log([
       `hook status #${number}：`,
       `- core.hooksPath: ${hp.status === 0 ? hp.stdout : '(未安装)'}`,
       `- hook 脚本: ${fs.existsSync(hookFile) ? hookFile : '(不存在)'}`,
+      `- 可执行: ${executable ? 'yes' : 'no'}`,
       `- 最近 precommit 证据: ${state.precommitEvidence ? `${state.precommitEvidence.verdict} ${state.precommitEvidence.sha256.slice(0, 12)}` : '(无)'}`,
     ].join('\n'));
   } else {

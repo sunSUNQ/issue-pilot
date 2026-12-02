@@ -1,24 +1,34 @@
-// GOV-02 (#152): pre-commit hook machinery — unit tests for the pure pieces
-// (manifest collection with injected IO, staged/worktree mismatch, untracked
-// exemption, submission evidence gate, hook template).
+// GOV-02 (#152/#155): pre-commit hook machinery — unit tests for the pure
+// pieces (manifest collection with injected tree IO, status/hidden-index
+// parsing, submission evidence gate, hook template/executable bit).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
-  collectManifestInputs, stagedWorktreeMismatch, untrackedViolations,
-  submissionEvidenceGate, hookTemplate,
+  collectManifestInputs, dirtyViolations, hiddenIndexPathsZ,
+  stagedWorktreeMismatch, statusPathsZ, submissionEvidenceGate, hookTemplate,
+  splitNul, untrackedViolations, writePrecommitHook,
 } from '../scripts/verification-contract.mjs';
+import { sha256Hex } from '../scripts/lib.mjs';
+
+const TREE = {
+  'scripts/cli.mjs': 'cli-tree-content',
+  'scripts/new.mjs': 'new-tree-content',
+  'scripts/renamed.mjs': 'renamed-tree-content',
+};
 
 const fakeIo = (overrides = {}) => ({
-  runGit: (args) => {
-    if (args[0] === 'rev-parse') return { ok: true, out: 'base-sha-123\n' };
-    if (args[0] === 'diff') return {
-      ok: true,
-      out: 'M\tscripts/cli.mjs\nA\tscripts/new.mjs\nD\tscripts/gone.mjs\nR100\tscripts/old.mjs\tscripts/renamed.mjs\n',
-    };
-    return { ok: false, out: '' };
-  },
-  readFile: (rel) => ({ 'scripts/cli.mjs': 'cli-content', 'scripts/new.mjs': 'new-content', 'scripts/renamed.mjs': 'renamed-content' }[rel] ?? `content-of-${rel}`),
-  gitShow: (ref, rel) => `base-of-${rel}`,
+  runGit: (args) => (args[0] === 'rev-parse'
+    ? { ok: true, out: 'base-sha-123\n' }
+    : { ok: false, out: '' }),
+  diffNameStatus: () => ({
+    ok: true,
+    out: 'M\tscripts/cli.mjs\nA\tscripts/new.mjs\nD\tscripts/gone.mjs\nR100\tscripts/old.mjs\tscripts/renamed.mjs\n',
+  }),
+  treeFile: (rel) => TREE[rel] ?? `tree-of-${rel}`,
+  baseFile: (ref, rel) => `base-of-${rel}`,
   ...overrides,
 });
 
@@ -31,15 +41,72 @@ test('collectManifestInputs: parses M/A/D/R entries with per-status hashing', ()
   assert.equal(byPath['scripts/gone.mjs'].status, 'deleted');
   assert.equal(byPath['scripts/old.mjs'].status, 'deleted');
   assert.equal(byPath['scripts/renamed.mjs'].status, 'added');
-  // deleted paths hash the BASE version, added/modified hash worktree content
-  assert.notEqual(byPath['scripts/gone.mjs'].sha256, byPath['scripts/new.mjs'].sha256);
+  // added/modified hash the verified tree; deleted hash the base tree
+  assert.equal(byPath['scripts/cli.mjs'].sha256, sha256Hex(TREE['scripts/cli.mjs']));
+  assert.equal(byPath['scripts/renamed.mjs'].sha256, sha256Hex(TREE['scripts/renamed.mjs']));
+  assert.equal(byPath['scripts/gone.mjs'].sha256, sha256Hex('base-of-scripts/gone.mjs'));
 });
 
 test('collectManifestInputs: missing base fails closed', () => {
   assert.throws(
-    () => collectManifestInputs('main', { runGit: () => ({ ok: false, out: '' }), readFile: () => '', gitShow: () => '' }),
+    () => collectManifestInputs('main', {
+      runGit: () => ({ ok: false, out: '' }),
+      diffNameStatus: () => ({ ok: true, out: '' }),
+      treeFile: () => '', baseFile: () => '',
+    }),
     /无法解析 origin\/main/,
   );
+});
+
+test('collectManifestInputs: unsupported diff status fails closed', () => {
+  assert.throws(
+    () => collectManifestInputs('main', fakeIo({
+      diffNameStatus: () => ({ ok: true, out: 'U\tscripts/conflict.mjs\n' }),
+    })),
+    /不支持的 diff 状态 U/,
+  );
+});
+
+test('statusPathsZ: NUL entries, spaces and rename originals', () => {
+  assert.deepEqual(
+    statusPathsZ(' M a b\0?? .issue-pilot/x\0R  new name\0old name\0'),
+    ['a b', '.issue-pilot/x', 'new name', 'old name'],
+  );
+});
+
+test('dirtyViolations: only the repository-root .issue-pilot/ is exempt', () => {
+  assert.deepEqual(
+    dirtyViolations([
+      '.issue-pilot/precommit-evidence.json',
+      'src/.issue-pilot/payload',
+      'docs/.issue-pilot',
+      'tmp.txt',
+    ]),
+    ['src/.issue-pilot/payload', 'docs/.issue-pilot', 'tmp.txt'],
+  );
+});
+
+test('hiddenIndexPathsZ: assume-unchanged and skip-worktree are rejected', () => {
+  assert.deepEqual(
+    hiddenIndexPathsZ('H src/a.c\0h src/b.c\0S src/c.c\0M src/d.c\0'),
+    ['src/b.c', 'src/c.c'],
+  );
+  assert.deepEqual(splitNul('a\0b\0'), ['a', 'b']);
+});
+
+test('writePrecommitHook: POSIX hook file is executable', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('executable bit is POSIX-only');
+    return;
+  }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gov155-'));
+  try {
+    const file = path.join(directory, 'pre-commit');
+    writePrecommitHook(file, '#!/bin/sh\nexit 1\n');
+    assert.ok((fs.statSync(file).mode & 0o111) !== 0, 'hook must be executable');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('stagedWorktreeMismatch: identical sets yield no mismatch', () => {
