@@ -1,6 +1,8 @@
 // Verification Contract block（## 验证合同）— unified Schema V1（GOV-01/GOV-03）。
-// Frozen together with the GOV-01 / GOV-03 issue bodies. Pure functions only
-// (no git, no GitHub); IO is the caller's responsibility (cli.mjs precommit).
+// Frozen together with the GOV-01 / GOV-03 issue bodies. The parsing/manifest
+// helpers are pure; `writePrecommitHook` is the one fs helper (GOV-02 #155) and
+// exists so the POSIX executable bit is testable.
+import fs from 'node:fs';
 import { sha256Hex } from './lib.mjs';
 
 export const CONTRACT_HEADING = '## 验证合同';
@@ -116,29 +118,94 @@ export function buildContentManifest({ baseSha, files, contractSha256, reposLoca
 // GOV-02 (#152) — manifest collection + submission evidence gate + hook template.
 // ---------------------------------------------------------------------------
 
-// Collect manifest inputs from a worktree via injected IO (testable without
-// a real repo). io = { runGit(args)->{ok,out}, readFile(rel)->string,
-// gitShow(ref,rel)->string }. Throws fail-closed on missing base.
+// Collect manifest inputs from a *tree* via injected IO (testable without a
+// real repo). The tree is whatever the caller is about to ship: the index for
+// precommit (`:path`) or HEAD for submit (`HEAD:path`). Hashing the worktree
+// here was #155's P1: a worktree can differ from the tree being committed
+// (`assume-unchanged`, staged-but-uncommitted), so the evidence would attest
+// content the push never contains.
+// io = { runGit(args)->{ok,out}, diffNameStatus(baseSha)->{ok,out},
+//        treeFile(rel)->string, baseFile(ref,rel)->string }.
 export function collectManifestInputs(base, io) {
   const baseRes = io.runGit(['rev-parse', '--verify', `origin/${base}`]);
   if (!baseRes.ok) throw new Error(`无法解析 origin/${base}（fail-closed）`);
   const baseSha = baseRes.out.trim();
-  const diffOut = io.runGit(['diff', '--name-status', baseSha]).out;
+  const diff = io.diffNameStatus(baseSha);
+  if (diff.ok === false) throw new Error('无法读取待验证快照的 diff（fail-closed）');
   const files = [];
-  for (const raw of diffOut.split(/\r?\n/).filter(Boolean)) {
+  for (const raw of diff.out.split(/\r?\n/).filter(Boolean)) {
     const [statusRaw, ...rest] = raw.split('\t');
     const letter = statusRaw[0];
     if (letter === 'R') {
       const [oldPath, newPath] = rest;
-      files.push({ path: oldPath, status: 'deleted', sha256: sha256Hex(io.gitShow(baseSha, oldPath)) });
-      files.push({ path: newPath, status: 'added', sha256: sha256Hex(io.readFile(newPath)) });
+      files.push({ path: oldPath, status: 'deleted', sha256: sha256Hex(io.baseFile(baseSha, oldPath)) });
+      files.push({ path: newPath, status: 'added', sha256: sha256Hex(io.treeFile(newPath)) });
     } else if (letter === 'D') {
-      files.push({ path: rest[0], status: 'deleted', sha256: sha256Hex(io.gitShow(baseSha, rest[0])) });
+      files.push({ path: rest[0], status: 'deleted', sha256: sha256Hex(io.baseFile(baseSha, rest[0])) });
+    } else if (letter === 'A' || letter === 'M' || letter === 'T') {
+      files.push({
+        path: rest[0], status: letter === 'A' ? 'added' : 'modified',
+        sha256: sha256Hex(io.treeFile(rest[0])),
+      });
     } else {
-      files.push({ path: rest[0], status: letter === 'A' ? 'added' : 'modified', sha256: sha256Hex(io.readFile(rest[0])) });
+      throw new Error(`不支持的 diff 状态 ${statusRaw}（fail-closed）：${rest.join('\t')}`);
     }
   }
   return { baseSha, files };
+}
+
+// NUL-delimited name lists from `git ... -z` (paths are never quoted, so
+// newlines/specials cannot smuggle an exempt-looking name).
+export function splitNul(output) {
+  return String(output ?? '').split('\0').filter(Boolean);
+}
+
+// `git status --porcelain=v1 -z` → every path the status entry names.
+// Rename/copy entries carry the original path in the following NUL field.
+export function statusPathsZ(output) {
+  const parts = String(output ?? '').split('\0');
+  const paths = [];
+  for (let index = 0; index < parts.length; index += 1) {
+    const entry = parts[index];
+    if (!entry) continue;
+    const xy = entry.slice(0, 2);
+    const path = entry.slice(3);
+    if (path) paths.push(path);
+    if (xy[0] === 'R' || xy[0] === 'C') {
+      const original = parts[index + 1];
+      if (original) paths.push(original);
+      index += 1;
+    }
+  }
+  return paths;
+}
+
+// Dirty-path gate (#155): exempt only the repository-root governance dir.
+// A nested `src/.issue-pilot/x` is a normal path and must still fail closed.
+export function dirtyViolations(paths, exemptPrefix = '.issue-pilot/') {
+  return paths.filter((path) => !path.startsWith(exemptPrefix));
+}
+
+// `git ls-files -v -z`: an assume-unchanged/skip-worktree entry hides a
+// tracked change from status/diff. The gate cannot prove the verified tree is
+// the committed tree while such an entry exists, so it fails closed.
+export function hiddenIndexPathsZ(output) {
+  const hidden = [];
+  for (const entry of splitNul(output)) {
+    if (entry.length < 3) continue;
+    const tag = entry[0];
+    const path = entry.slice(2);
+    if (tag === 'S' || (tag >= 'a' && tag <= 'z')) hidden.push(path);
+  }
+  return hidden;
+}
+
+// Install the hook atomically enough for the gate: write the template, then
+// make it executable. Git on POSIX silently ignores a non-executable hook
+// (#155 P1), so the chmod is part of the contract, not a nicety.
+export function writePrecommitHook(hookFile, content) {
+  fs.writeFileSync(hookFile, content, 'utf8');
+  fs.chmodSync(hookFile, 0o755);
 }
 
 // Staged vs worktree snapshot mismatch (GOV-02 GATE-3): if the staged set and
